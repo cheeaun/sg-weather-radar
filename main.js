@@ -109,6 +109,12 @@ let allTimestamps = [];
 let lastRadarSignature = null;
 let themePreference = localStorage.getItem(THEME_STORAGE_KEY) || 'system';
 let appliedStyle = null;
+// A diff-based swap can lose the race (MapLibre nulls its own AbortController in the
+// catch), leaving the old style live and no style.load to rebuild the overlays on.
+const STYLE_SWAP_TIMEOUT_MS = 10 * 1000;
+let styleSwapPending = false;
+let styleSwapAt = 0;
+let styleSwapTries = 0;
 const darkModeQuery = matchMedia('(prefers-color-scheme: dark)');
 
 let radarOpacity = clamp(parseFloat(localStorage.getItem(OPACITY_STORAGE_KEY)), 0.1, 1) || 0.75;
@@ -786,12 +792,29 @@ function applyTheme() {
   const style = mapStyleForTheme(theme);
   if (map && appliedStyle !== style) {
     appliedStyle = style;
+    styleSwapPending = true;
+    styleSwapAt = Date.now();
+    styleSwapTries = 0;
     map.setStyle(style);
   }
   updateThemeButtons();
   if (showWind && windMotionQuery.matches) renderWindStatic();
   if (showAqi) renderAqi();
   if (showPsi) renderAirQuality();
+}
+
+// A swap that never lands leaves no style.load, so nothing rebuilds the overlay stack.
+function retryPendingStyleSwap() {
+  if (!styleSwapPending || !map) return;
+  if (Date.now() - styleSwapAt < STYLE_SWAP_TIMEOUT_MS) return;
+  // The style JSON itself may be unreachable; give up rather than loop on it.
+  if (styleSwapTries >= 2) {
+    styleSwapPending = false;
+    return;
+  }
+  styleSwapTries++;
+  styleSwapAt = Date.now();
+  map.setStyle(appliedStyle);
 }
 
 function setThemePreference(pref) {
@@ -1067,6 +1090,8 @@ function initMap() {
   });
   map.on('style.load', () => {
     styleReady = true;
+    styleSwapPending = false;
+    styleSwapTries = 0;
     addRadarLayers();
     addLandOutline();
     addAqiLayers();
@@ -1083,6 +1108,15 @@ function initMap() {
     addRainNearCircleLayer();
     addRainNearLinkLayer();
     raisePlaceLabels();
+  });
+  // A lost context frees every GPU object while the JS bookkeeping survives, and
+  // MapLibre reloads the style (without custom layers) on restore, so drop the epoch
+  // to force a re-upload. That reload also fires style.load, which re-adds everything.
+  map.on('webglcontextlost', () => {
+    radarEpoch++;
+  });
+  map.on('webglcontextrestored', () => {
+    radarEpoch++;
   });
   map.on('moveend', updateRainNearLinkLabelVisibility);
   map.on('moveend', queueTickRainRange);
@@ -2051,11 +2085,7 @@ function missingRangesFor(slotMs) {
     // re-signed fetch lands inside the slot instead of waiting for the next one.
     if (frame && failedImageActive(frame.url)) return true;
     // Same for a signature past the presign window: nothing on screen can reload it.
-    if (
-      frame &&
-      !frameSignatureFresh(frame) &&
-      radarShownKey.get(range) !== displayImageKey(range, frame)
-    )
+    if (frame && !frameSignatureFresh(frame) && shownKey(range) !== displayImageKey(range, frame))
       return true;
     return !frame;
   });
@@ -2161,6 +2191,40 @@ function radarDataStale() {
 // those states: post-throttle timers, a wedged lock, and a frame no path will re-apply.
 const RADAR_PENDING_MAX_MS = 45 * 1000;
 
+// A matching shown key means "this frame was uploaded", not "this frame is on screen":
+// a swap or a context reset can drop the pixels and leave the bookkeeping behind, and
+// every path then trusts the key and never re-uploads. Probe the map itself.
+function radarFrameLost(range, frame) {
+  const key = frame && displayImageKey(range, frame);
+  if (!key || shownKey(range) !== key) return false;
+  const layerId = `radar-${range}`;
+  if (!map || !map.getLayer(layerId)) return true;
+  if (smoothRadar) {
+    const L = smoothLayers[range];
+    return !L || !L.field;
+  }
+  if (map.getLayoutProperty(layerId, 'visibility') === 'none') return true;
+  // A rebuilt source falls back to the 1x1 blank; real frames are 480x480.
+  const image = map.getSource(layerId)?.image;
+  return Boolean(image && image.width <= 2);
+}
+
+function lostRangesFor(index) {
+  if (!allTimestamps.length) return [];
+  const slotMs = new Date(allTimestamps[index]).getTime();
+  return RANGES.filter((range) => radarFrameLost(range, framesMap[range]?.get(slotMs)));
+}
+
+// showFrame is a no-op for a range whose shown key still matches, so a lost frame has
+// to be forgotten first or the self-heal paths "re-render" nothing at all.
+function forgetLostFrames(event) {
+  const lost = lostRangesFor(currentIndex);
+  if (!lost.length) return false;
+  noteRadarDiag({ event, ranges: lost, slot: allTimestamps[currentIndex], smooth: smoothRadar });
+  for (const range of lost) radarShownKey.delete(range);
+  return true;
+}
+
 function radarStalledFrame() {
   if (!allTimestamps.length) return null;
   const slotMs = new Date(allTimestamps[currentIndex]).getTime();
@@ -2168,7 +2232,7 @@ function radarStalledFrame() {
     const frame = framesMap[range]?.get(slotMs);
     if (!frame || failedImageActive(frame.url) || !frameSignatureFresh(frame)) continue;
     const key = displayImageKey(range, frame);
-    if (radarShownKey.get(range) === key) continue;
+    if (shownKey(range) === key) continue;
     if (
       radarPendingKey.get(range) === key &&
       Date.now() - (radarPendingAt.get(range) || 0) < RADAR_PENDING_MAX_MS
@@ -2181,6 +2245,13 @@ function radarStalledFrame() {
 
 function radarWatchdog() {
   if (document.visibilityState === 'hidden') return;
+  retryPendingStyleSwap();
+  // Display self-heal first: a lost frame needs no network, so the fetch-chain
+  // branches below must not starve it.
+  if (forgetLostFrames('watchdog')) {
+    showFrame(currentIndex);
+    return;
+  }
   if (fetchRadarBusy) {
     // A fetch suspended mid-flight must not block every later attempt.
     if (Date.now() - lastFetchStart <= 60 * 1000) return;
@@ -2917,6 +2988,30 @@ const smoothDataCache = new Map();
 // never evicts a frame it will immediately revisit.
 const FRAME_CACHE_MAX = RANGES.length * Math.ceil((PAST_HOURS * 60 * 60 * 1000) / SLOT_MS + 2);
 const radarShownKey = new Map();
+// A shown key only means something for the style/context that uploaded it: a swap or a
+// lost context drops the pixels but keeps this bookkeeping, so each upload is stamped
+// with a generation a swap bumps — a stale entry can never short-circuit the re-upload.
+let radarEpoch = 0;
+function shownKey(range) {
+  const entry = radarShownKey.get(range);
+  return entry && entry.epoch === radarEpoch ? entry.key : undefined;
+}
+function markShown(range, key) {
+  radarShownKey.set(range, { key, epoch: radarEpoch });
+}
+// A stuck shown key is invisible from the outside; keep the last few losses so a report
+// can say which path fired.
+const RADAR_DIAG_KEY = 'sgwr-radar-diag';
+const RADAR_DIAG_MAX = 20;
+function noteRadarDiag(entry) {
+  console.warn('Radar frame lost:', entry);
+  try {
+    const log = JSON.parse(localStorage.getItem(RADAR_DIAG_KEY) || '[]');
+    log.push({ at: new Date().toISOString(), ...entry });
+    while (log.length > RADAR_DIAG_MAX) log.shift();
+    localStorage.setItem(RADAR_DIAG_KEY, JSON.stringify(log));
+  } catch {}
+}
 const radarPendingKey = new Map();
 // When the pending load started: a load frozen mid-flight never settles, so the
 // watchdog needs an age to declare it abandoned and try a fresh one.
@@ -2960,7 +3055,7 @@ function boxRing(bb) {
 
 function addRadarLayers() {
   if (!map || !styleReady) return;
-  radarShownKey.clear();
+  radarEpoch++;
   for (const range of RANGES) {
     if (map.getSource(`radar-${range}`)) continue;
     map.addSource(`radar-${range}`, {
@@ -2983,12 +3078,15 @@ function addRadarLayers() {
   if (allTimestamps.length) showFrame(currentIndex);
 }
 
-// Custom shader layers replace the raster layers when smooth is on.
+// Custom shader layers replace the raster layers when smooth is on. Like the wind
+// layer they survive a diff-based setStyle but not their stack position: the new
+// style's own layers are appended above them and bury the radar for good, so they
+// are always removed and re-added (which also rebuilds their GL state).
 function addSmoothLayers() {
   if (!map || !styleReady) return;
   for (const range of RANGES) {
     const id = `smooth-${range}`;
-    if (map.getLayer(id)) continue;
+    if (map.getLayer(id)) map.removeLayer(id);
     try {
       map.addLayer(makeSmoothLayer(range));
     } catch (e) {
@@ -4909,6 +5007,7 @@ void main() {
 `;
 const smoothGL = {
   program: null,
+  gl: null,
   version: 0,
   aPos: 0,
   aUv: 0,
@@ -4922,11 +5021,14 @@ const smoothGL = {
 const smoothLayers = {};
 
 function initSmoothGL(gl) {
-  if (smoothGL.program && smoothGL.version === SMOOTH_SHADER_VERSION) return;
-  if (smoothGL.program) {
+  // The program belongs to one context: a lost/restored context leaves it dead but
+  // non-null, so the version check alone would keep drawing with orphaned objects.
+  const sameContext = smoothGL.gl === gl;
+  if (smoothGL.program && sameContext && smoothGL.version === SMOOTH_SHADER_VERSION) return;
+  if (smoothGL.program && sameContext) {
     gl.deleteProgram(smoothGL.program);
-    smoothGL.program = null;
   }
+  smoothGL.program = null;
   const compile = (type, src) => {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, src);
@@ -4984,6 +5086,7 @@ function initSmoothGL(gl) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ramp);
+  smoothGL.gl = gl;
   smoothGL.version = SMOOTH_SHADER_VERSION;
 }
 
@@ -5139,6 +5242,17 @@ function makeSmoothLayer(range) {
       this.dirty = false;
       smoothLayers[range] = this;
     },
+    onRemove(map, gl) {
+      if (smoothLayers[range] === this) delete smoothLayers[range];
+      this.field = null;
+      this.dirty = false;
+      // A lost context has already freed these; deleting then would only warn.
+      if (!gl || gl.isContextLost()) return;
+      gl.deleteTexture(this._tex);
+      gl.deleteTexture(this._maskTex);
+      gl.deleteBuffer(this._posBuf);
+      gl.deleteBuffer(this._uvBuf);
+    },
     render(gl) {
       if (!smoothRadar || !this.field) return;
       // Recompile on shader-version mismatch so hot-swapped code can't
@@ -5273,14 +5387,14 @@ function applyRadarFrame(range, frame, slotMs) {
   }
   // A signature past the presign window can only 403 on first load. Keep a frame that is
   // already drawn, but never start a download the poll is about to re-sign anyway.
-  if (!frameSignatureFresh(frame) && radarShownKey.get(range) !== key) {
+  if (!frameSignatureFresh(frame) && shownKey(range) !== key) {
     hide();
     return;
   }
   if (smoothRadar) {
     if (map.getLayer(layerId)) map.setLayoutProperty(layerId, 'visibility', 'none');
     setSmoothRangeVisible(range, true);
-    if (radarShownKey.get(range) === key) {
+    if (shownKey(range) === key) {
       clearSlow();
       clearRadarPending(range);
       return;
@@ -5304,7 +5418,7 @@ function applyRadarFrame(range, frame, slotMs) {
         L.field = field;
         L.dirty = true;
         if (map) map.triggerRepaint();
-        radarShownKey.set(range, key);
+        markShown(range, key);
         clearRadarPending(range);
         clearSlow();
         updateBoundaryAvailability();
@@ -5319,7 +5433,7 @@ function applyRadarFrame(range, frame, slotMs) {
   setSmoothRangeVisible(range, false);
   map.setLayoutProperty(layerId, 'visibility', 'visible');
   source.setCoordinates(bbCoordinatesOf(boundaryBoxes[range] || RADAR_BOUNDS[range]));
-  if (radarShownKey.get(range) === key) {
+  if (shownKey(range) === key) {
     clearSlow();
     clearRadarPending(range);
     if (map.getLayer(layerId)) map.setLayoutProperty(layerId, 'visibility', 'visible');
@@ -5342,7 +5456,7 @@ function applyRadarFrame(range, frame, slotMs) {
       const src = styleReady && map.getSource(`radar-${range}`);
       if (!src || radarPendingKey.get(range) !== key) return;
       src.updateImage({ image: canvas });
-      radarShownKey.set(range, key);
+      markShown(range, key);
       clearRadarPending(range);
       clearSlow();
       updateBoundaryAvailability();
@@ -5689,7 +5803,7 @@ function computeAvailability() {
     // the previous image stays up and counts as available for a short grace
     // period (RADAR_STRIPE_DELAY_MS); only slow loads, or a range with nothing
     // shown yet, get the striped placeholder.
-    const shown = radarShownKey.get(range) === key;
+    const shown = shownKey(range) === key;
     const briefLoad =
       radarPendingKey.get(range) === key &&
       radarShownKey.has(range) &&
@@ -6088,6 +6202,8 @@ const WIND_LAYER_ID = 'wind-layer';
 const LAND_OUTLINE_LAYER_ID = 'land-outline';
 const LAND_OUTLINE_INLAND_LAYER_ID = 'land-outline-inland';
 let windProgram = null;
+// The program belongs to one context; a restored context needs a fresh one.
+let windGLContext = null;
 let windTexture = null;
 let windQuadBuffer = null;
 let windAPos = 0;
@@ -6622,7 +6738,7 @@ void main() {
 `;
 
 function initWindGL(gl) {
-  if (windProgram) return;
+  if (windProgram && windGLContext === gl) return;
   const compile = (type, src) => {
     const shader = gl.createShader(type);
     gl.shaderSource(shader, src);
@@ -6645,6 +6761,7 @@ function initWindGL(gl) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  windGLContext = gl;
 }
 
 function compositeWind(gl) {
@@ -6874,6 +6991,9 @@ function prefetchFrames(index) {
 function showFrame(index) {
   if (!allTimestamps.length) return;
   currentIndex = index;
+  // A frame the map has lost while its key still matches would short-circuit the
+  // re-apply below, so drop it here rather than waiting for the watchdog.
+  forgetLostFrames('frame');
   const slotMs = new Date(allTimestamps[index]).getTime();
 
   // Apply every range before recomputing the hatch. RANGES runs 480 → 240 →
@@ -9151,6 +9271,7 @@ fetchAtSlot();
 restartCountdown();
 function refreshAfterWake() {
   pruneApiCache();
+  retryPendingStyleSwap();
   // A fetch that hung across sleep must not block every later attempt.
   inflightFetches.clear();
   if (Date.now() - lastFetchStart > 60 * 1000) fetchRadarBusy = false;
@@ -9171,8 +9292,12 @@ function refreshAfterWake() {
     fetchAtSlot();
     return;
   }
-  // Same frames, but a frozen/style-reloaded map can have lost its radar textures.
-  if (allTimestamps.length) showFrame(currentIndex);
+  // Same frames, but a frozen/style-reloaded map can have lost its radar textures; the
+  // shown keys still match then, so forget the lost ranges before re-applying.
+  if (allTimestamps.length) {
+    forgetLostFrames('wake');
+    showFrame(currentIndex);
+  }
 }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
@@ -9185,6 +9310,7 @@ window.addEventListener('pageshow', (e) => {
 // A frozen (not just hidden) page resumes with every timer it missed; treat it the same.
 document.addEventListener('resume', refreshAfterWake);
 window.addEventListener('online', () => {
+  retryPendingStyleSwap();
   if (radarDataStale()) fetchAtSlot();
 });
 setInterval(tickCountdown, 1000);
