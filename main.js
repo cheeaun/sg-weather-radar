@@ -571,6 +571,34 @@ class OverlayToggleControl {
       );
     });
     container.appendChild(lightningBtn);
+    cloudButton = document.createElement('button');
+    cloudButton.type = 'button';
+    cloudButton.className = 'toggle-btn';
+    cloudButton.dataset.tip = 'Clouds';
+    cloudButton.setAttribute('aria-label', 'Clouds');
+    cloudButton.innerHTML =
+      '<svg class="toggle-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M6 19a5 5 0 0 1-1-9.9 7 7 0 0 1 13.6 1.9A4 4 0 0 1 18 19Z"/></svg>';
+    cloudStatus.prepend(cloudButton.firstElementChild.cloneNode(true));
+    updateCloudLabel(showClouds ? 'Clouds · loading' : 'Clouds');
+    cloudButton.addEventListener('click', () => {
+      showClouds = !showClouds;
+      localStorage.setItem('sgwr-clouds', showClouds ? 'on' : 'off');
+      updateCloudLabel(showClouds ? 'Clouds · loading' : 'Clouds');
+      refreshAttribution();
+      refreshClouds();
+      if (!showClouds) {
+        removeCloudLayer();
+        cloudFrames.clear();
+        clearTimeout(cloudSeek);
+        for (const tile of cloudTiles.values()) disposeCloudTile(tile);
+        cloudComposites.clear();
+        cloudHostFailures.clear();
+        cloudTiles.clear();
+      }
+      showToast(showClouds ? 'Showing satellite clouds' : 'Hiding satellite clouds');
+    });
+    container.appendChild(cloudButton);
+
     const windBtn = document.createElement('button');
     windBtn.type = 'button';
     windBtn.className = 'toggle-btn';
@@ -822,6 +850,342 @@ function setThemePreference(pref) {
   themePreference = pref;
   localStorage.setItem(THEME_STORAGE_KEY, pref);
   applyTheme();
+}
+
+// ExpTech lists start with a Unix timestamp followed by deltas, all in seconds.
+let showClouds = localStorage.getItem('sgwr-clouds') === 'on';
+let cloudOpacity = clamp(Number(localStorage.getItem('sgwr-cloud-opacity') ?? 0.7), 0.1, 1);
+let cloudButton, cloudPoll, cloudRefresh, cloudTemplate;
+let cloudSeek,
+  cloudRetry = false;
+const cloudFrames = new Map();
+const cloudTiles = new Map();
+const cloudComposites = new Map();
+const cloudHostFailures = new Map();
+const CLOUD_SLOT_MS = 10 * 60 * 1000;
+const CLOUD_RETRY_MS = 90_000;
+const CLOUD_HOSTS = ['tnn1', 'tyo1'];
+const cloudSlider = document.getElementById('cloud-opacity');
+cloudSlider.value = cloudOpacity;
+cloudSlider.addEventListener('input', () => {
+  cloudOpacity = Number(cloudSlider.value);
+  localStorage.setItem('sgwr-cloud-opacity', cloudSlider.value);
+  if (map.getLayer('clouds')) map.setPaintProperty('clouds', 'raster-opacity', cloudOpacity);
+  updateCloudLabel();
+});
+
+const cloudStatus = document.getElementById('cloud-status');
+function updateCloudLabel(label = cloudStatus.textContent) {
+  if (cloudButton) {
+    cloudButton.setAttribute('aria-pressed', String(showClouds));
+    cloudButton.classList.toggle('toggle-active', showClouds);
+  }
+  cloudStatus.hidden = !showClouds;
+  cloudStatus.querySelector('span').textContent = label;
+  document.getElementById('cloud-label').textContent = label;
+  document.getElementById('cloud-value').textContent = Math.round(cloudOpacity * 100) + '%';
+}
+
+async function cloudList(node, channel, signal) {
+  const response = await fetch(
+    `https://api.core-${node}.exptech.dev/api/v2/tiles/satellite/${channel}/list`,
+    { signal },
+  );
+  if (!response.ok) throw new Error('Satellite list unavailable');
+  let time = 0;
+  return (await response.json()).map((delta) => (time += delta));
+}
+
+function cloudDaylight(seconds) {
+  const hour = (seconds / 3600 + SG_CENTER[0] / 15) % 24;
+  return cloudRamp(Math.min(hour - 6, 18 - hour));
+}
+
+function cloudPollDelay(latest, now) {
+  // Full-disk scans take ten minutes, plus publication time.
+  const next = latest * 1000 + CLOUD_SLOT_MS + 12 * 60 * 1000;
+  return clamp(next - now, CLOUD_RETRY_MS, CLOUD_SLOT_MS);
+}
+
+async function refreshClouds() {
+  clearTimeout(cloudPoll);
+  if (!showClouds || document.hidden) {
+    cloudRefresh?.abort();
+    cloudRefresh = null;
+    return;
+  }
+  if (cloudRefresh) return;
+  const controller = (cloudRefresh = new AbortController());
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]);
+  const now = Date.now() / 1000;
+  // Include dusk scans still reachable on the one-hour radar timeline.
+  const visibleNeeded = cloudDaylight(now) || cloudDaylight(now - 75 * 60);
+  let latest = 0;
+  let firstRender;
+  await Promise.allSettled(
+    CLOUD_HOSTS.map(async (node) => {
+      const [ir, visible] = await Promise.allSettled([
+        cloudList(node, 13, signal),
+        visibleNeeded ? cloudList(node, 3, signal) : [],
+      ]);
+      if (controller.signal.aborted || !ir.value?.length) return;
+      latest = Math.max(latest, ir.value.at(-1));
+      cloudFrames.set(node, {
+        times: ir.value,
+        visible: new Set(visible.value ?? cloudFrames.get(node)?.visible),
+      });
+      // Give the other host a brief chance to advertise a newer scan without blocking startup.
+      if (!cloudTemplate && !firstRender) {
+        firstRender = setTimeout(() => {
+          if (!controller.signal.aborted) renderClouds();
+        }, 250);
+      }
+    }),
+  );
+  clearTimeout(firstRender);
+  if (controller.signal.aborted) return;
+  cloudRefresh = null;
+  if (cloudRetry) cloudTemplate = null;
+  renderClouds();
+  const missingVisible =
+    cloudDaylight(latest) && ![...cloudFrames.values()].some((feed) => feed.visible.has(latest));
+  cloudPoll = setTimeout(
+    refreshClouds,
+    missingVisible ? CLOUD_RETRY_MS : cloudPollDelay(latest, Date.now()),
+  );
+}
+
+function removeCloudLayer() {
+  if (map.getLayer('clouds')) map.removeLayer('clouds');
+  if (map.getSource('clouds')) map.removeSource('clouds');
+  cloudTemplate = null;
+}
+
+function renderClouds() {
+  if (!showClouds || !styleReady || styleSwapPending || document.hidden) return;
+  const target =
+    Math.min(Date.now(), new Date(allTimestamps[currentIndex] ?? Date.now()).getTime()) / 1000;
+  let time = 0,
+    host,
+    daylight;
+  for (const [node, feed] of cloudFrames) {
+    const t = feed.times.findLast((t) => t <= target);
+    if (t > time || (t === time && !daylight && cloudDaylight(t) && feed.visible.has(t))) {
+      time = t;
+      host = node;
+      daylight = feed.visible.has(t) && cloudDaylight(t) > 0;
+    }
+  }
+  if (!time || target - time > 3600) {
+    removeCloudLayer();
+    updateCloudLabel(cloudRefresh ? 'Clouds · loading' : 'Clouds · unavailable');
+    return;
+  }
+  const template = `sgcloud://${host}/${time}/${daylight ? 1 : 0}/${resolvedTheme()}/{z}/{x}/{y}`;
+  const source = map.getSource('clouds');
+  if (template !== cloudTemplate) cloudRetry = false;
+  if (!cloudRetry) updateCloudLabel(`Clouds · ${formatTime(time * 1000)}`);
+  if (source && template === cloudTemplate) return;
+  cloudTemplate = template;
+  if (source) {
+    source.setTiles([template]);
+    return;
+  }
+  const { upperLeft: nw, lowerRight: se } = RADAR_BOUNDS[480];
+  map.addSource('clouds', {
+    type: 'raster',
+    tiles: [template],
+    tileSize: 256,
+    maxzoom: 9,
+    bounds: [nw.longitude, se.latitude, se.longitude, nw.latitude],
+  });
+  map.addLayer(
+    {
+      id: 'clouds',
+      type: 'raster',
+      source: 'clouds',
+      paint: {
+        'raster-opacity': cloudOpacity,
+        'raster-fade-duration': 0,
+      },
+    },
+    'radar-480',
+  );
+}
+
+async function downloadCloudTile(host, channel, time, path, signal) {
+  const nodes = [host, ...CLOUD_HOSTS.filter((node) => node !== host)];
+  if (cloudHostFailures.get(host) > Date.now()) nodes.reverse();
+  for (const node of nodes) {
+    const feed = cloudFrames.get(node);
+    if (node !== host && !(channel === 13 ? feed?.times.includes(time) : feed?.visible.has(time)))
+      continue;
+    signal.throwIfAborted();
+    try {
+      const response = await fetch(
+        `https://static.core-${node}.exptech.dev/api/v2/tiles/satellite/${path}.webp`,
+        {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+        },
+      );
+      if (!response.ok) throw new Error('Satellite tile unavailable');
+      const bitmap = await createImageBitmap(await response.blob());
+      if (signal.aborted) {
+        bitmap.close();
+        return null;
+      }
+      cloudHostFailures.delete(node);
+      return bitmap;
+    } catch {
+      if (signal.aborted) return null;
+      cloudHostFailures.set(node, Date.now() + CLOUD_RETRY_MS);
+    }
+  }
+  return null;
+}
+
+function disposeCloudTile(tile) {
+  tile.controller.abort();
+  tile.bitmap?.close();
+}
+
+// Each child holds its shared IR parent until drawing finishes or MapLibre cancels it.
+function cloudTile(host, channel, time, z, x, y, signal) {
+  const key = `${channel}/normal/${time}/${z}/${x}/${y}`;
+  let tile = cloudTiles.get(key);
+  if (!tile) {
+    const controller = new AbortController();
+    tile = { controller, users: 0 };
+    tile.image = downloadCloudTile(host, channel, time, key, controller.signal).then((bitmap) => {
+      tile.bitmap = bitmap;
+      if (controller.signal.aborted) bitmap?.close();
+      return bitmap;
+    });
+  }
+  cloudTiles.delete(key);
+  cloudTiles.set(key, tile);
+  tile.users++;
+  signal.addEventListener(
+    'abort',
+    () => {
+      if (--tile.users || cloudTiles.get(key) !== tile) return;
+      if (!tile.bitmap) {
+        cloudTiles.delete(key);
+        disposeCloudTile(tile);
+      }
+      for (const [id, entry] of cloudTiles) {
+        if (cloudTiles.size <= 16) break;
+        if (entry.users) continue;
+        cloudTiles.delete(id);
+        disposeCloudTile(entry);
+      }
+    },
+    { once: true },
+  );
+  return tile.image;
+}
+
+function cloudRamp(x) {
+  const t = clamp(x, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+maplibregl.addProtocol('sgcloud', async ({ url }, { signal }) => {
+  const [, , host, stamp, visible, theme, ...coords] = url.split('/');
+  const [z, x, y] = coords.map(Number);
+  const irZoom = Math.min(z, 7);
+  const scale = 2 ** (z - irZoom);
+  const time = Number(stamp);
+  const blend = visible === '1' ? cloudDaylight(time) : 0;
+  signal.throwIfAborted();
+  if (!showClouds) throw new DOMException('Clouds disabled', 'AbortError');
+  // Store RGBA data so MapLibre owns each returned bitmap independently.
+  const key = `${stamp}/${visible}/${theme}/${z}/${x}/${y}`;
+  let image = cloudComposites.get(key);
+  if (image) {
+    cloudComposites.delete(key);
+    cloudComposites.set(key, image);
+  } else {
+    const lease = new AbortController();
+    const consumer = AbortSignal.any([signal, lease.signal]);
+    try {
+      const [ir, vis] = await Promise.all([
+        cloudTile(host, 13, time, irZoom, Math.floor(x / scale), Math.floor(y / scale), consumer),
+        blend && cloudTile(host, 3, time, z, x, y, consumer),
+      ]);
+      signal.throwIfAborted();
+      if (!showClouds) throw new DOMException('Clouds disabled', 'AbortError');
+      const incomplete = !ir || (blend && !vis);
+      if (incomplete && cloudTemplate?.startsWith(`sgcloud://${host}/${stamp}/`)) {
+        cloudRetry = true;
+        updateCloudLabel('Clouds · incomplete');
+        clearTimeout(cloudPoll);
+        cloudPoll = setTimeout(refreshClouds, CLOUD_RETRY_MS);
+      }
+      if (!ir) throw new Error('Cloud imagery unavailable');
+      image = composeCloudTile(ir, vis, blend, theme, z, x, y, scale);
+      if (!incomplete) {
+        cloudComposites.set(key, image);
+        if (cloudComposites.size > 48) cloudComposites.delete(cloudComposites.keys().next().value);
+      }
+    } finally {
+      lease.abort();
+    }
+  }
+  const data = await createImageBitmap(image);
+  if (signal.aborted) data.close();
+  signal.throwIfAborted();
+  return { data };
+});
+
+function composeCloudTile(ir, vis, blend, theme, z, x, y, scale) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(ir, -(x % scale) * 256, -(y % scale) * 256, 256 * scale, 256 * scale);
+  const image = ctx.getImageData(0, 0, 256, 256);
+  const pixels = image.data;
+  let light;
+  if (vis) {
+    ctx.clearRect(0, 0, 256, 256);
+    ctx.drawImage(vis, 0, 0);
+    light = ctx.getImageData(0, 0, 256, 256).data;
+  }
+  const darkCloudMap = theme === 'dark';
+  for (let i = 0; i < pixels.length; i += 4) {
+    const cold = pixels[i + 3] / 255;
+    let alpha = cold;
+    if (light) {
+      // Suppress reflected sunlight from land and sea before lifting thin clouds.
+      const bright = cloudRamp((light[i + 3] / 255 - 0.4) / 0.45);
+      const fused = Math.max(cold * 0.75, bright * (0.4 + 0.6 * cloudRamp(cold / 0.25)));
+      alpha += (fused - cold) * blend;
+    }
+    // Lift thin clouds without turning clear pixels opaque or flattening dense cores.
+    pixels[i] = darkCloudMap ? 145 + 49 * alpha : 65 - 30 * alpha;
+    pixels[i + 1] = darkCloudMap ? 153 + 47 * alpha : 71 - 31 * alpha;
+    pixels[i + 2] = darkCloudMap ? 231 + 24 * alpha : 133 - 43 * alpha;
+    pixels[i + 3] = 255 * alpha ** (darkCloudMap ? 0.8 : 0.68);
+  }
+  // Raster bounds select intersecting tiles. Clip their outer edges to the radar extent.
+  const { upperLeft: nw, lowerRight: se } = RADAR_BOUNDS[480];
+  const a = maplibregl.MercatorCoordinate.fromLngLat([nw.longitude, nw.latitude]);
+  const b = maplibregl.MercatorCoordinate.fromLngLat([se.longitude, se.latitude]);
+  const size = 256 * 2 ** z;
+  const left = clamp(Math.floor(a.x * size) - x * 256, 0, 256);
+  const right = clamp(Math.ceil(b.x * size) - x * 256, 0, 256);
+  const top = clamp(Math.floor(a.y * size) - y * 256, 0, 256);
+  const bottom = clamp(Math.ceil(b.y * size) - y * 256, 0, 256);
+  pixels.fill(0, 0, top * 1024);
+  pixels.fill(0, bottom * 1024);
+  if (left || right < 256) {
+    for (let row = top; row < bottom; row++) {
+      const offset = row * 1024;
+      pixels.fill(0, offset, offset + left * 4);
+      pixels.fill(0, offset + right * 4, offset + 1024);
+    }
+  }
+  return image;
 }
 
 function applyOpacity(value) {
@@ -1093,6 +1457,7 @@ function initMap() {
     styleSwapPending = false;
     styleSwapTries = 0;
     addRadarLayers();
+    renderClouds();
     addLandOutline();
     addAqiLayers();
     renderAirQuality();
@@ -3313,6 +3678,8 @@ function refreshAttribution() {
     showAqi && AQI_ATTRIBUTION,
     showAqi && HOTSPOT_ATTRIBUTION,
     showWind && WIND_ATTRIBUTION,
+    showClouds &&
+      'JMA Himawari-9 via NOAA Open Data, <a href="https://exptech.dev" target="_blank" rel="noopener">ExpTech Studio</a>',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -6991,6 +7358,10 @@ function prefetchFrames(index) {
 function showFrame(index) {
   if (!allTimestamps.length) return;
   currentIndex = index;
+  if (showClouds) {
+    clearTimeout(cloudSeek);
+    cloudSeek = setTimeout(renderClouds, 90);
+  }
   // A frame the map has lost while its key still matches would short-circuit the
   // re-apply below, so drop it here rather than waiting for the watchdog.
   forgetLostFrames('frame');
@@ -9267,6 +9638,9 @@ function tickCountdown() {
 pruneApiCache();
 registerServiceWorker();
 initMap();
+document.addEventListener('visibilitychange', refreshClouds);
+window.addEventListener('online', refreshClouds);
+refreshClouds();
 fetchAtSlot();
 restartCountdown();
 function refreshAfterWake() {

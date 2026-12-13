@@ -1102,6 +1102,10 @@ body.cam-enhance-on .camera-tile img {
   overscroll-behavior: contain;
   touch-action: pan-y;
 }
+#settings-sheet {
+  max-height: 95dvh;
+  overflow-y: auto;
+}
 .sheet.open {
   transform: translateY(0);
 }
@@ -1422,6 +1426,20 @@ body.cam-enhance-on .camera-tile img {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+#cloud-status:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+#cloud-status svg {
+  width: 14px;
+  height: 14px;
 }
 /* Legend collapse: the row collapses to 0fr so the panel shrinks smoothly. */
 .masthead-legends {
