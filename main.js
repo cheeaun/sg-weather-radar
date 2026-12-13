@@ -856,6 +856,10 @@ function setThemePreference(pref) {
 let showClouds = localStorage.getItem('sgwr-clouds') === 'on';
 let cloudOpacity = clamp(Number(localStorage.getItem('sgwr-cloud-opacity') ?? 0.7), 0.1, 1);
 let cloudButton, cloudPoll, cloudRefresh, cloudTemplate;
+let cloudFaded = false;
+function displayedCloudOpacity() {
+  return cloudOpacity * (cloudFaded ? 0.8 : 1);
+}
 let cloudSeek,
   cloudRetry = false;
 const cloudFrames = new Map();
@@ -870,7 +874,8 @@ cloudSlider.value = cloudOpacity;
 cloudSlider.addEventListener('input', () => {
   cloudOpacity = Number(cloudSlider.value);
   localStorage.setItem('sgwr-cloud-opacity', cloudSlider.value);
-  if (map.getLayer('clouds')) map.setPaintProperty('clouds', 'raster-opacity', cloudOpacity);
+  if (map.getLayer('clouds'))
+    map.setPaintProperty('clouds', 'raster-opacity', displayedCloudOpacity());
   updateCloudLabel();
 });
 
@@ -961,30 +966,54 @@ function removeCloudLayer() {
   cloudTemplate = null;
 }
 
+function cloudObservation(time) {
+  let ir;
+  for (const [host, feed] of cloudFrames) {
+    if (!feed.times.includes(time)) continue;
+    if (cloudDaylight(time) && feed.visible.has(time)) return host + ':' + time + ':1';
+    ir ??= host + ':' + time + ':0';
+  }
+  return ir;
+}
+
+function cloudScans(target, now) {
+  if (!Number.isFinite(target) || target > now) return [];
+  const exact = cloudObservation(target);
+  if (exact) return [exact];
+  const half = SLOT_MS / 1000;
+  if (target + half > now) return [];
+  const before = cloudObservation(target - half);
+  const after = cloudObservation(target + half);
+  return before && after ? [before, after] : [];
+}
+
 function renderClouds() {
   if (!showClouds || !styleReady || styleSwapPending || document.hidden) return;
-  const target =
-    Math.min(Date.now(), new Date(allTimestamps[currentIndex] ?? Date.now()).getTime()) / 1000;
-  let time = 0,
-    host,
-    daylight;
-  for (const [node, feed] of cloudFrames) {
-    const t = feed.times.findLast((t) => t <= target);
-    if (t > time || (t === time && !daylight && cloudDaylight(t) && feed.visible.has(t))) {
-      time = t;
-      host = node;
-      daylight = feed.visible.has(t) && cloudDaylight(t) > 0;
-    }
+  const slot = Date.parse(allTimestamps[currentIndex]);
+  const now = Date.now() / 1000;
+  let latest = 0;
+  for (const feed of cloudFrames.values()) {
+    latest = Math.max(latest, feed.times.findLast((t) => t <= now) ?? 0);
   }
-  if (!time || target - time > 3600) {
+  const faded = slot > latest * 1000;
+  const time = faded ? latest * 1000 : slot;
+  const scans = latest ? cloudScans(time / 1000, now) : [];
+  if (!scans.length) {
     removeCloudLayer();
-    updateCloudLabel(cloudRefresh ? 'Clouds · loading' : 'Clouds · unavailable');
+    updateCloudLabel(
+      !cloudFrames.size && cloudRefresh ? 'Clouds · loading' : 'Clouds · unavailable',
+    );
     return;
   }
-  const template = `sgcloud://${host}/${time}/${daylight ? 1 : 0}/${resolvedTheme()}/{z}/{x}/{y}`;
+  const template = `sgcloud://tiles/${scans.join('+')}/${resolvedTheme()}/{z}/{x}/{y}`;
   const source = map.getSource('clouds');
   if (template !== cloudTemplate) cloudRetry = false;
-  if (!cloudRetry) updateCloudLabel(`Clouds · ${formatTime(time * 1000)}`);
+  if (!cloudRetry)
+    updateCloudLabel(`Clouds · ${formatTime(time)}${scans.length === 2 ? ' (estimated)' : ''}`);
+  if (cloudFaded !== faded) {
+    cloudFaded = faded;
+    if (source) map.setPaintProperty('clouds', 'raster-opacity', displayedCloudOpacity());
+  }
   if (source && template === cloudTemplate) return;
   cloudTemplate = template;
   if (source) {
@@ -1005,7 +1034,7 @@ function renderClouds() {
       type: 'raster',
       source: 'clouds',
       paint: {
-        'raster-opacity': cloudOpacity,
+        'raster-opacity': displayedCloudOpacity(),
         'raster-fade-duration': 0,
       },
     },
@@ -1090,82 +1119,251 @@ function cloudRamp(x) {
   return t * t * (3 - 2 * t);
 }
 
-maplibregl.addProtocol('sgcloud', async ({ url }, { signal }) => {
-  const [, , host, stamp, visible, theme, ...coords] = url.split('/');
-  const [z, x, y] = coords.map(Number);
+// Serialize pixel work and yield between batches. Fetches and bitmap decoding stay parallel.
+let cloudWork = Promise.resolve();
+let cloudWorkMs = 0;
+function scheduleCloudWork(signal, run) {
+  const job = cloudWork.then(async () => {
+    signal.throwIfAborted();
+    if (cloudWorkMs >= 5) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      cloudWorkMs = 0;
+      signal.throwIfAborted();
+    }
+    if (!showClouds) throw new DOMException('Clouds disabled', 'AbortError');
+    const start = performance.now();
+    const result = run();
+    cloudWorkMs += performance.now() - start;
+    return result;
+  });
+  cloudWork = job.catch(() => {});
+  return job;
+}
+
+// 192 one-byte opacity fields occupy 12 MiB, independent of the map theme.
+function cachedCloud(key) {
+  const image = cloudComposites.get(key);
+  if (image) {
+    cloudComposites.delete(key);
+    cloudComposites.set(key, image);
+  }
+  return image;
+}
+
+function cacheCloud(key, image) {
+  cloudComposites.set(key, image);
+  if (cloudComposites.size > 192) cloudComposites.delete(cloudComposites.keys().next().value);
+}
+
+async function observedCloudTile(scan, key, z, x, y, signal, incomplete) {
+  const cached = cachedCloud(key);
+  if (cached) return cached;
+  const [host, stamp, visible] = scan.split(':');
   const irZoom = Math.min(z, 7);
   const scale = 2 ** (z - irZoom);
   const time = Number(stamp);
   const blend = visible === '1' ? cloudDaylight(time) : 0;
+  const lease = new AbortController();
+  const consumer = AbortSignal.any([signal, lease.signal]);
+  try {
+    const [ir, vis] = await Promise.all([
+      cloudTile(host, 13, time, irZoom, Math.floor(x / scale), Math.floor(y / scale), consumer),
+      blend && cloudTile(host, 3, time, z, x, y, consumer),
+    ]);
+    signal.throwIfAborted();
+    if (!showClouds) throw new DOMException('Clouds disabled', 'AbortError');
+    if (!ir || (blend && !vis)) incomplete();
+    if (!ir) throw new Error('Cloud imagery unavailable');
+    const image = await scheduleCloudWork(signal, () =>
+      composeCloudTile(ir, vis, blend, z, x, y, scale),
+    );
+    if (!blend || vis) cacheCloud(key, image);
+    return image;
+  } finally {
+    lease.abort();
+  }
+}
+
+maplibregl.addProtocol('sgcloud', async ({ url }, { signal }) => {
   signal.throwIfAborted();
   if (!showClouds) throw new DOMException('Clouds disabled', 'AbortError');
-  // Store RGBA data so MapLibre owns each returned bitmap independently.
-  const key = `${stamp}/${visible}/${theme}/${z}/${x}/${y}`;
-  let image = cloudComposites.get(key);
-  if (image) {
-    cloudComposites.delete(key);
-    cloudComposites.set(key, image);
-  } else {
-    const lease = new AbortController();
-    const consumer = AbortSignal.any([signal, lease.signal]);
-    try {
-      const [ir, vis] = await Promise.all([
-        cloudTile(host, 13, time, irZoom, Math.floor(x / scale), Math.floor(y / scale), consumer),
-        blend && cloudTile(host, 3, time, z, x, y, consumer),
-      ]);
-      signal.throwIfAborted();
-      if (!showClouds) throw new DOMException('Clouds disabled', 'AbortError');
-      const incomplete = !ir || (blend && !vis);
-      if (incomplete && cloudTemplate?.startsWith(`sgcloud://${host}/${stamp}/`)) {
-        cloudRetry = true;
-        updateCloudLabel('Clouds · incomplete');
-        clearTimeout(cloudPoll);
-        cloudPoll = setTimeout(refreshClouds, CLOUD_RETRY_MS);
-      }
-      if (!ir) throw new Error('Cloud imagery unavailable');
-      image = composeCloudTile(ir, vis, blend, theme, z, x, y, scale);
-      if (!incomplete) {
-        cloudComposites.set(key, image);
-        if (cloudComposites.size > 48) cloudComposites.delete(cloudComposites.keys().next().value);
-      }
-    } finally {
-      lease.abort();
+  const [, , , pair, theme, ...coords] = url.split('/');
+  const [z, x, y] = coords.map(Number);
+  const scans = pair.split('+');
+  const keys = scans.map((scan) => scan.slice(scan.indexOf(':') + 1) + '/' + coords.join('/'));
+  const key = keys.join('+');
+  let image = cachedCloud(key);
+  if (!image) {
+    let complete = true;
+    function incomplete() {
+      complete = false;
+      if (!cloudTemplate?.startsWith(`sgcloud://tiles/${pair}/`) || cloudRetry) return;
+      cloudRetry = true;
+      updateCloudLabel('Clouds · incomplete');
+      clearTimeout(cloudPoll);
+      cloudPoll = setTimeout(refreshClouds, CLOUD_RETRY_MS);
+    }
+    const [before, after] = await Promise.all(
+      scans.map((scan, i) => observedCloudTile(scan, keys[i], z, x, y, signal, incomplete)),
+    );
+    image = before;
+    if (after) {
+      image = await scheduleCloudWork(signal, () => interpolateClouds(before, after, z));
+      if (complete) cacheCloud(key, image);
     }
   }
-  const data = await createImageBitmap(image);
+  const rgba = await scheduleCloudWork(signal, () => colorCloudTile(image, theme));
+  const data = await createImageBitmap(rgba);
   if (signal.aborted) data.close();
   signal.throwIfAborted();
   return { data };
 });
 
-function composeCloudTile(ir, vis, blend, theme, z, x, y, scale) {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 256;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+// Match blocks symmetrically about the midpoint on quarter-resolution opacity fields.
+const cloudMotionScratch = {
+  a: new Uint8Array(64 * 64),
+  b: new Uint8Array(64 * 64),
+  flow: new Float32Array(9 * 9 * 2),
+  smooth: new Float32Array(9 * 9 * 2),
+};
+function cloudMotion(before, after, z) {
+  const { a, b, flow, smooth } = cloudMotionScratch;
+  for (let y = 0; y < 64; y++)
+    for (let x = 0; x < 64; x++) {
+      let sumA = 0,
+        sumB = 0;
+      for (let row = 0; row < 4; row++) {
+        const i = (y * 4 + row) * 256 + x * 4;
+        sumA += before[i] + before[i + 1] + before[i + 2] + before[i + 3];
+        sumB += after[i] + after[i + 1] + after[i + 2] + after[i + 3];
+      }
+      a[y * 64 + x] = sumA >> 4;
+      b[y * 64 + x] = sumB >> 4;
+    }
+  // Zero motion on shared tile boundaries keeps neighbouring tiles continuous.
+  const radius = Math.max(1, Math.round(4 * 2 ** (z - 9)));
+  for (let gy = 1; gy < 8; gy++)
+    for (let gx = 1; gx < 8; gx++) {
+      const center = gy * 8 * 64 + gx * 8;
+      let best = Infinity;
+      const index = (gy * 9 + gx) * 2;
+      for (let dy = -radius; dy <= radius; dy++)
+        for (let dx = -radius; dx <= radius; dx++) {
+          const offset = dy * 64 + dx;
+          let error = (dx * dx + dy * dy) * 64;
+          for (let j = -4; j < 4 && error < best; j++) {
+            const start = center + j * 64;
+            for (let k = start - 4; k < start + 4; k++)
+              error += Math.abs(a[k - offset] - b[k + offset]);
+          }
+          if (error < best) {
+            best = error;
+            flow[index] = dx * 4;
+            flow[index + 1] = dy * 4;
+          }
+        }
+    }
+  // Suppress isolated vectors where clouds grew or dissipated between scans.
+  for (let row = 1; row < 8; row++) {
+    for (let i = row * 18 + 2; i < row * 18 + 16; i++) {
+      smooth[i] = (4 * flow[i] + flow[i - 2] + flow[i + 2] + flow[i - 18] + flow[i + 18]) / 8;
+    }
+  }
+  return smooth;
+}
+
+function sampleCloudAlpha(pixels, x, y) {
+  const ix = x | 0,
+    iy = y | 0;
+  const i = iy * 256 + ix;
+  const fx = x - ix,
+    fy = y - iy;
+  const top = pixels[i] + fx * (pixels[i + 1] - pixels[i]);
+  const bottom = pixels[i + 256] + fx * (pixels[i + 257] - pixels[i + 256]);
+  return top + fy * (bottom - top);
+}
+
+function interpolateClouds(a, b, z) {
+  const flow = cloudMotion(a, b, z);
+  const image = new Uint8ClampedArray(256 * 256);
+  for (let y = 0; y < 256; y++) {
+    const fy = (y % 32) / 32;
+    for (let x = 0; x < 256; x++) {
+      const i = y * 256 + x;
+      const j = ((y >> 5) * 9 + (x >> 5)) * 2;
+      const fx = (x % 32) / 32;
+      const left = (1 - fx) * (1 - fy),
+        right = fx * (1 - fy),
+        bottom = (1 - fx) * fy,
+        corner = fx * fy;
+      const dx =
+        flow[j] * left + flow[j + 2] * right + flow[j + 18] * bottom + flow[j + 20] * corner;
+      const dy =
+        flow[j + 1] * left + flow[j + 3] * right + flow[j + 19] * bottom + flow[j + 21] * corner;
+      const opacity =
+        (!dx && !dy) || x >= 254 || y >= 254
+          ? (a[i] + b[i]) / 2
+          : (sampleCloudAlpha(a, x - dx, y - dy) + sampleCloudAlpha(b, x + dx, y + dy)) / 2;
+      image[i] = opacity;
+    }
+  }
+  return image;
+}
+
+// Cache the light-mode opacity curve for precision in faint clouds. Apply colour only at upload.
+const cloudOpacityCurve = Uint8ClampedArray.from(
+  { length: 4097 },
+  (_, i) => 255 * (i / 4096) ** 0.68,
+);
+function cloudPalette(dark) {
+  const colors = new Uint8ClampedArray(256 * 4);
+  for (let i = 0; i < 256; i++) {
+    const alpha = (i / 255) ** (1 / 0.68);
+    colors[i * 4] = dark ? 145 + 49 * alpha : 65 - 30 * alpha;
+    colors[i * 4 + 1] = dark ? 153 + 47 * alpha : 71 - 31 * alpha;
+    colors[i * 4 + 2] = dark ? 231 + 24 * alpha : 133 - 43 * alpha;
+    colors[i * 4 + 3] = dark ? 255 * alpha ** 0.8 : i;
+  }
+  return new Uint32Array(colors.buffer);
+}
+const cloudPalettes = { light: cloudPalette(false), dark: cloudPalette(true) };
+function colorCloudTile(alpha, theme) {
+  const image = new ImageData(256, 256);
+  const pixels = new Uint32Array(image.data.buffer);
+  const palette = cloudPalettes[theme];
+  for (let i = 0; i < alpha.length; i++) pixels[i] = palette[alpha[i]];
+  return image;
+}
+
+let cloudContext;
+function composeCloudTile(ir, vis, blend, z, x, y, scale) {
+  if (!cloudContext) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 256;
+    cloudContext = canvas.getContext('2d', { willReadFrequently: true });
+  }
+  const ctx = cloudContext;
+  ctx.clearRect(0, 0, 256, 256);
   ctx.drawImage(ir, -(x % scale) * 256, -(y % scale) * 256, 256 * scale, 256 * scale);
-  const image = ctx.getImageData(0, 0, 256, 256);
-  const pixels = image.data;
+  const irPixels = ctx.getImageData(0, 0, 256, 256).data;
+  const pixels = new Uint8ClampedArray(256 * 256);
   let light;
   if (vis) {
     ctx.clearRect(0, 0, 256, 256);
     ctx.drawImage(vis, 0, 0);
     light = ctx.getImageData(0, 0, 256, 256).data;
   }
-  const darkCloudMap = theme === 'dark';
-  for (let i = 0; i < pixels.length; i += 4) {
-    const cold = pixels[i + 3] / 255;
+  for (let i = 3; i < irPixels.length; i += 4) {
+    const cold = irPixels[i] / 255;
     let alpha = cold;
     if (light) {
       // Suppress reflected sunlight from land and sea before lifting thin clouds.
-      const bright = cloudRamp((light[i + 3] / 255 - 0.4) / 0.45);
+      const bright = cloudRamp((light[i] / 255 - 0.4) / 0.45);
       const fused = Math.max(cold * 0.75, bright * (0.4 + 0.6 * cloudRamp(cold / 0.25)));
       alpha += (fused - cold) * blend;
     }
     // Lift thin clouds without turning clear pixels opaque or flattening dense cores.
-    pixels[i] = darkCloudMap ? 145 + 49 * alpha : 65 - 30 * alpha;
-    pixels[i + 1] = darkCloudMap ? 153 + 47 * alpha : 71 - 31 * alpha;
-    pixels[i + 2] = darkCloudMap ? 231 + 24 * alpha : 133 - 43 * alpha;
-    pixels[i + 3] = 255 * alpha ** (darkCloudMap ? 0.8 : 0.68);
+    pixels[i >> 2] = cloudOpacityCurve[Math.round(alpha * 4096)];
   }
   // Raster bounds select intersecting tiles. Clip their outer edges to the radar extent.
   const { upperLeft: nw, lowerRight: se } = RADAR_BOUNDS[480];
@@ -1176,16 +1374,16 @@ function composeCloudTile(ir, vis, blend, theme, z, x, y, scale) {
   const right = clamp(Math.ceil(b.x * size) - x * 256, 0, 256);
   const top = clamp(Math.floor(a.y * size) - y * 256, 0, 256);
   const bottom = clamp(Math.ceil(b.y * size) - y * 256, 0, 256);
-  pixels.fill(0, 0, top * 1024);
-  pixels.fill(0, bottom * 1024);
+  pixels.fill(0, 0, top * 256);
+  pixels.fill(0, bottom * 256);
   if (left || right < 256) {
     for (let row = top; row < bottom; row++) {
-      const offset = row * 1024;
-      pixels.fill(0, offset, offset + left * 4);
-      pixels.fill(0, offset + right * 4, offset + 1024);
+      const offset = row * 256;
+      pixels.fill(0, offset, offset + left);
+      pixels.fill(0, offset + right, offset + 256);
     }
   }
-  return image;
+  return pixels;
 }
 
 function applyOpacity(value) {
@@ -7358,6 +7556,7 @@ function prefetchFrames(index) {
 function showFrame(index) {
   if (!allTimestamps.length) return;
   currentIndex = index;
+  const slotMs = new Date(allTimestamps[index]).getTime();
   if (showClouds) {
     clearTimeout(cloudSeek);
     cloudSeek = setTimeout(renderClouds, 90);
@@ -7365,7 +7564,6 @@ function showFrame(index) {
   // A frame the map has lost while its key still matches would short-circuit the
   // re-apply below, so drop it here rather than waiting for the watchdog.
   forgetLostFrames('frame');
-  const slotMs = new Date(allTimestamps[index]).getTime();
 
   // Apply every range before recomputing the hatch. RANGES runs 480 → 240 →
   // 70; at a forecast slot 480/240 have no frame and hide() immediately,
