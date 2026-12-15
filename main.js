@@ -301,9 +301,8 @@ function formatDate(iso) {
 
 // First write is silent so the page doesn't animate empty hosts in; later
 // writes roll. Timeline duration stays under the 1s playback step so ghosts
-// don't stack; summary uses Scritto defaults (550ms, no bounce).
+// don't stack. The summary text never rolls; it changes at once.
 const ROLL_TIMELINE = { transition: { duration: 400 }, bounce: true };
-const ROLL_SUMMARY = { transition: { duration: 300 }, bounce: false };
 // Donut ticks every 1s; keep the roll shorter than that gap.
 const ROLL_DONUT = { transition: { duration: 350 }, bounce: false };
 
@@ -372,13 +371,14 @@ function applyRainSummary(host, rollEl, text) {
   host._heightToken = (host._heightToken || 0) + 1;
   const token = host._heightToken;
 
-  // Pin before the roll so the host can't flash to the new content height.
+  // Pin before the text change so the host can't flash to the new content height.
   host.style.height = `${startH}px`;
-  // While playing, change the text at once. Do not roll each frame.
-  if (playbackTimer && typeof rollEl.update === 'function' && rollEl._scrittoReady) {
+  // Summary text changes at once. Do not roll it.
+  if (typeof rollEl.update === 'function') {
     rollEl.value = text || '';
+    rollEl._scrittoReady = true;
   } else {
-    setRoll(rollEl, text || '', ROLL_SUMMARY);
+    rollEl.textContent = text || '';
   }
   host.classList.toggle('show', show);
 
