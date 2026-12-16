@@ -1764,9 +1764,22 @@ function writeApiCache(url, data) {
 }
 
 const inflightFetches = new Map();
+// A request can wedge without ever settling (a frozen tab keeps the promise pending,
+// a network change mid-sleep drops the reply). Dedupe entries expire instead of
+// serving that dead promise to every later refresh for the rest of the day.
+const INFLIGHT_MAX_MS = FETCH_TIMEOUT * (FETCH_RETRIES + 1) + 5 * 1000;
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// A hard deadline that does not depend on the request honouring its abort signal.
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 const rateStamps = [];
@@ -1781,8 +1794,13 @@ async function acquireRateSlot() {
     while (rateStamps.length && rateStamps[0] - now > RATE_WINDOW_MS) rateStamps.shift();
     while (rateStamps.length && now - rateStamps[0] >= RATE_WINDOW_MS) rateStamps.shift();
     if (now < rateBlockedUntil) {
-      await delay(Math.min(rateBlockedUntil - now, RATE_BLOCK_MS) + 5);
-      continue;
+      // A backwards clock correction can park the block hours away; only wait out a
+      // plausible one, never hold every API read hostage to a stale stamp.
+      if (rateBlockedUntil - now > RATE_BLOCK_MS) rateBlockedUntil = 0;
+      else {
+        await delay(rateBlockedUntil - now + 5);
+        continue;
+      }
     }
     if (rateStamps.length < RATE_MAX) {
       rateStamps.push(now);
@@ -1824,8 +1842,14 @@ async function fetchWithRetry(url, cached, retries = FETCH_RETRIES) {
     let waitMs = FETCH_RETRY_DELAY;
     try {
       await acquireRateSlot();
-      res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) });
-      if (res.ok) return { data: await res.json(), fresh: true };
+      res = await withTimeout(
+        fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) }),
+        FETCH_TIMEOUT,
+        'API request',
+      );
+      if (res.ok) {
+        return { data: await withTimeout(res.json(), FETCH_TIMEOUT, 'API body'), fresh: true };
+      }
       if (res.status === 409 && cached) return { data: cached.data, fresh: false };
       if (res.status === 429) {
         rateBlockedUntil = Date.now() + RATE_BLOCK_MS;
@@ -1856,20 +1880,23 @@ function isCacheable(json) {
 // back to a still-valid cache entry on failure (never re-stamped as fresh). Entries past
 // the cache TTL are invisible to readApiCache — their signed image URLs are dead.
 async function apiFetch(url, { maxAgeMs = 0, retries = FETCH_RETRIES } = {}) {
-  if (inflightFetches.has(url)) return inflightFetches.get(url);
-  const promise = (async () => {
-    const cached = readApiCache(url);
-    if (cached && Date.now() - cached.cachedAt < maxAgeMs) return cached.data;
+  const inflight = inflightFetches.get(url);
+  if (inflight && Date.now() - inflight.at < INFLIGHT_MAX_MS) return inflight.promise;
+  const cached = readApiCache(url);
+  if (cached && Date.now() - cached.cachedAt < maxAgeMs) return cached.data;
 
+  const entry = { at: Date.now(), promise: null };
+  entry.promise = (async () => {
     const { data, fresh } = await fetchWithRetry(url, cached, retries);
     if (fresh && isCacheable(data)) writeApiCache(url, data);
     return data;
   })();
-  inflightFetches.set(url, promise);
+  inflightFetches.set(url, entry);
   try {
-    return await promise;
+    return await entry.promise;
   } finally {
-    inflightFetches.delete(url);
+    // A newer attempt may have replaced this entry meanwhile.
+    if (inflightFetches.get(url) === entry) inflightFetches.delete(url);
   }
 }
 
@@ -2494,13 +2521,22 @@ function slotFrames(frames) {
   return slots;
 }
 
+// A kept frame is only worth keeping inside the window we fetch: past it its
+// presigned URL is long dead, and keeping the slot would freeze the timeline in
+// the past (hours-old scan time) instead of letting the app report the outage.
+function retainableFrame(frame, nowSlot) {
+  if (!frame || frame.nowcast) return false;
+  return slotOf(frame.timestamp) >= nowSlot - WINDOW_MS;
+}
+
 // Fresh frames win per slot; last-known slots the fresh set lacks (a lagging
 // upstream page, a publish the poll transiently missed) stay on the timeline so
 // the newest scan can't vanish for a whole poll cycle. Retained slots bounded
-// by the fresh span's oldest edge (no window creep) and by now + 1 slot: the
-// 70km feed publishes the next slot ~47s early, so a frame keying above nowSlot
-// is legit and must survive a merge inside that window, while sentinels beyond
-// it are excluded anyway (frame.nowcast) and pruned slots stay pruned.
+// by the fresh span's oldest edge (no window creep), by now + 1 slot, and by the
+// fetch window: the 70km feed publishes the next slot ~47s early, so a frame
+// keying above nowSlot is legit and must survive a merge inside that window,
+// while sentinels beyond it are excluded anyway (frame.nowcast) and pruned slots
+// stay pruned.
 function mergeFrameSlots(prevSlots, freshFrames) {
   const slots = slotFrames(freshFrames);
   if (!prevSlots || !slots.size) return slots;
@@ -2510,7 +2546,8 @@ function mergeFrameSlots(prevSlots, freshFrames) {
   }
   const nowSlot = Math.floor(Date.now() / SLOT_MS) * SLOT_MS;
   for (const [slot, frame] of prevSlots) {
-    if (slots.has(slot) || slot < oldest || slot > nowSlot + SLOT_MS || frame.nowcast) continue;
+    if (slots.has(slot) || slot < oldest || slot > nowSlot + SLOT_MS) continue;
+    if (!retainableFrame(frame, nowSlot)) continue;
     slots.set(slot, frame);
   }
   return slots;
@@ -2529,6 +2566,7 @@ function compiledRangeFrames(prevRange, result) {
 function applyRadarData(rangeResults, strikes, floods) {
   const prevBoxes = boundaryBoxes;
   const prevFrames = framesByRange;
+  const nowSlot = Math.floor(Date.now() / SLOT_MS) * SLOT_MS;
   boundaryBoxes = {};
   framesByRange = {};
   framesMap = {};
@@ -2536,9 +2574,13 @@ function applyRadarData(rangeResults, strikes, floods) {
   for (const range of RANGES) {
     let result = rangeResults[range];
     // A full refresh that comes back empty for one range (pruned/missed cache read,
-    // transient upstream gap) must not erase the frames already on screen.
+    // transient upstream gap) must not erase the frames already on screen — but only
+    // while they are still inside the window we fetch, never as an archive.
     if ((!result || !result.frames.length) && prevFrames[range]?.length) {
-      result = { bb: prevBoxes[range], frames: prevFrames[range] };
+      result = {
+        bb: prevBoxes[range],
+        frames: prevFrames[range].filter((frame) => retainableFrame(frame, nowSlot)),
+      };
     }
     if (!result) continue;
     const compiled = compiledRangeFrames(prevFrames[range], result);
@@ -2550,12 +2592,10 @@ function applyRadarData(rangeResults, strikes, floods) {
   if (floods) floodAlerts = floods;
 
   addBoundaryLayers();
+  // A slow or wedged forecast pass must not hold the new scan off the timeline;
+  // recomputeNowcast falls back to a live redraw if it hasn't drawn in time.
   if (showNowcast) recomputeNowcast();
-  else {
-    const newSlots = rebuildTimeline();
-    updateSlider(newSlots);
-    showFrame(currentIndex);
-  }
+  else redrawLive();
 
   const sig = radarSignature();
   if (lastRadarSignature !== null && sig !== lastRadarSignature) flashNewData();
@@ -2577,11 +2617,16 @@ function mergeRangeResults(rangeResults) {
   }
   addBoundaryLayers();
   if (showNowcast) recomputeNowcast();
-  else {
-    const newSlots = rebuildTimeline();
-    updateSlider(newSlots);
-    showFrame(currentIndex);
-  }
+  else redrawLive();
+}
+
+// The live timeline is the source of truth: it is rebuilt here without waiting for
+// the forecast pass, so a wedged nowcast can never freeze the scan time again.
+function redrawLive() {
+  if (showNowcast) clearNowcastFrames();
+  const newSlots = rebuildTimeline();
+  updateSlider(newSlots);
+  showFrame(currentIndex);
 }
 
 let fetchRadarBusy = false;
@@ -2821,9 +2866,14 @@ function radarWatchdog() {
     return;
   }
   if (fetchRadarBusy) {
-    // A fetch suspended mid-flight must not block every later attempt.
+    // A fetch suspended mid-flight must not block every later attempt, and clearing
+    // the lock alone is not enough: the dedupe map still holds the wedged promise and
+    // would hand it to every later refresh for the rest of the day.
     if (Date.now() - lastFetchStart <= 60 * 1000) return;
     fetchRadarBusy = false;
+    inflightFetches.clear();
+    fetchAtSlot();
+    return;
   }
   // nextFetchAt is the only thing that re-arms refreshes; overdue means the chain died.
   if (Date.now() > nextFetchAt + POLL_INTERVAL) {
@@ -5335,8 +5385,12 @@ async function fetchRadarImage(url) {
     // same signature, so only retry the transient-looking failures.
     let fatal = false;
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) });
-      if (res.ok) return await res.blob();
+      const res = await withTimeout(
+        fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT) }),
+        FETCH_TIMEOUT,
+        'Radar image',
+      );
+      if (res.ok) return await withTimeout(res.blob(), FETCH_TIMEOUT, 'Radar image body');
       if (res.status === 403 || res.status === 404) fatal = true;
     } catch (e) {}
     if (fatal || attempt >= FETCH_RETRIES) throw new Error(`Radar image failed [${url}]`);
@@ -7613,6 +7667,8 @@ const NOWCAST_SHEET_PIXELS = 4000;
 const NOWCAST_SHEET_SIGMA = 8;
 const NOWCAST_FIT_MAX_AGE = 60 * 60 * 1000;
 const NOWCAST_FIT_MAX_SAMPLES = 120;
+// Live timeline fallback: the pass yields to the UI, so a stalled one must not own it.
+const NOWCAST_REDRAW_DEADLINE_MS = 4000;
 // ~290 m/px on the 70km canvas, so 4 px ≈ 1.2 km. Keep this below a typical
 // 5-min displacement (~8 px at 30 km/h) or no-motion persistence scores as
 // well as advection and the metric can't tell members apart.
@@ -9171,22 +9227,25 @@ function modelFitPercent() {
   return { model: mean('model'), persistence: mean('persistence'), n: nowcastFitSamples.length };
 }
 
+// Forecast sentinels are derived state: drop them before any timeline rebuild that
+// is about to re-derive them (or has the overlay off), including the live redraw.
+function clearNowcastFrames() {
+  nowcastCanvases.clear();
+  if (framesMap[70]) {
+    for (const [slot, frame] of framesMap[70]) if (frame.nowcast) framesMap[70].delete(slot);
+  }
+  if (framesByRange[70]) framesByRange[70] = framesByRange[70].filter((frame) => !frame.nowcast);
+  summaryShownKey = null;
+}
+
 function recomputeNowcast() {
   const generation = ++nowcastGeneration;
-  const clear = () => {
-    nowcastCanvases.clear();
-    if (framesMap[70]) {
-      for (const [slot, frame] of framesMap[70]) if (frame.nowcast) framesMap[70].delete(slot);
-    }
-    if (framesByRange[70]) framesByRange[70] = framesByRange[70].filter((frame) => !frame.nowcast);
-    summaryShownKey = null;
-  };
   const redraw = () => {
     const newSlots = rebuildTimeline();
     updateSlider(newSlots);
     if (allTimestamps.length) showFrame(currentIndex);
   };
-  clear();
+  clearNowcastFrames();
   const latest70 = newestLiveSlot(70);
   const latestGlobal = Math.max(...RANGES.map((range) => newestLiveSlot(range)));
   if (!showNowcast && nowcastPending.size) {
@@ -9218,6 +9277,12 @@ function recomputeNowcast() {
     return Promise.resolve();
   }
   const frames = liveFrames;
+  // The pass yields to the UI and can take a while; if it hasn't drawn the new
+  // timeline by NOWCAST_REDRAW_DEADLINE_MS, paint the live one and let the forecast
+  // slots land when (if) they arrive.
+  const deadline = setTimeout(() => {
+    if (generation === nowcastGeneration) redrawLive();
+  }, NOWCAST_REDRAW_DEADLINE_MS);
   const run = Promise.all(frames.map((frame) => prepareFrameImage(70, frame)))
     .then(async (canvases) => {
       if (generation !== nowcastGeneration) return;
@@ -9229,7 +9294,13 @@ function recomputeNowcast() {
       const cellsC = lineageCells[lineageCells.length - 1];
       const { tracks, pairs } = trackCells(lineageCells);
       const dense = await estimateDenseFlow(canvases, generation);
-      if (!dense || generation !== nowcastGeneration) return;
+      if (generation !== nowcastGeneration) return;
+      // No dense member means no forecast this run — but the live scan still has to
+      // reach the timeline, so never leave without a redraw.
+      if (!dense) {
+        redraw();
+        return;
+      }
       const hashValues = [];
       for (const track of tracks.values()) {
         if (track.median) hashValues.push(track.median.dx, track.median.dy);
@@ -9355,7 +9426,8 @@ function recomputeNowcast() {
         console.error('Nowcast error:', error);
         redraw();
       }
-    });
+    })
+    .finally(() => clearTimeout(deadline));
   return run;
 }
 
